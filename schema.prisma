@@ -1,0 +1,153 @@
+const express = require('express');
+const { z } = require('zod');
+const { PrismaClient } = require('@prisma/client');
+const { authenticate, isService } = require('../middleware/auth');
+
+const router = express.Router();
+const prisma = new PrismaClient();
+
+const serviceJobSchema = z.object({
+  customerId: z.string().uuid(),
+  vehicleId: z.string().uuid(),
+  serviceType: z.enum(['PERIODIC_MAINTENANCE', 'REPAIR', 'WARRANTY', 'RECALL',
+    'BODY_PAINT', 'DETAILING', 'INSPECTION', 'OTHER']),
+  complaint: z.string().min(1),
+  scheduledAt: z.string().datetime(),
+  mileage: z.number().optional(),
+});
+
+// GET /api/service
+router.get('/', authenticate, async (req, res, next) => {
+  try {
+    const { status, technicianId, page = 1, limit = 30 } = req.query;
+    const where = {};
+
+    if (req.user.role === 'SERVICE') where.technicianId = req.user.id;
+    if (status) where.status = status;
+    if (technicianId) where.technicianId = technicianId;
+
+    const [jobs, total] = await Promise.all([
+      prisma.serviceJob.findMany({
+        where,
+        include: {
+          customer: true,
+          vehicle: { select: { model: true, vin: true, color: true } },
+          technician: { select: { name: true } },
+          partsUsed: { include: { part: true } },
+        },
+        orderBy: { scheduledAt: 'asc' },
+        skip: (page - 1) * limit,
+        take: parseInt(limit),
+      }),
+      prisma.serviceJob.count({ where }),
+    ]);
+
+    res.json({ jobs, total });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/service
+router.post('/', authenticate, async (req, res, next) => {
+  try {
+    const data = serviceJobSchema.parse(req.body);
+    const job = await prisma.serviceJob.create({
+      data: { ...data, scheduledAt: new Date(data.scheduledAt) },
+      include: { customer: true, vehicle: true },
+    });
+    res.status(201).json(job);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PUT /api/service/:id/status
+router.put('/:id/status', authenticate, async (req, res, next) => {
+  try {
+    const { status, diagnosis, technicianId } = z.object({
+      status: z.enum(['SCHEDULED', 'CHECKED_IN', 'DIAGNOSING', 'AWAITING_PARTS',
+        'IN_PROGRESS', 'QUALITY_CHECK', 'COMPLETED', 'DELIVERED']),
+      diagnosis: z.string().optional(),
+      technicianId: z.string().uuid().optional(),
+    }).parse(req.body);
+
+    const data = {
+      status,
+      ...(diagnosis ? { diagnosis } : {}),
+      ...(technicianId ? { technicianId } : {}),
+      ...(status === 'CHECKED_IN' ? { checkedInAt: new Date() } : {}),
+      ...(status === 'COMPLETED' ? { completedAt: new Date() } : {}),
+      ...(status === 'DELIVERED' ? { deliveredAt: new Date() } : {}),
+    };
+
+    const job = await prisma.serviceJob.update({
+      where: { id: req.params.id },
+      data,
+      include: { customer: true, vehicle: true, technician: { select: { name: true } } },
+    });
+
+    res.json(job);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/service/:id/parts — add parts to job
+router.post('/:id/parts', authenticate, async (req, res, next) => {
+  try {
+    const { parts } = z.object({
+      parts: z.array(z.object({
+        partId: z.string().uuid(),
+        quantity: z.number().int().positive(),
+      })),
+    }).parse(req.body);
+
+    await prisma.$transaction(async (tx) => {
+      for (const p of parts) {
+        const part = await tx.part.findUniqueOrThrow({ where: { id: p.partId } });
+
+        if (part.stockQty < p.quantity) {
+          throw new Error(`Insufficient stock for ${part.name}`);
+        }
+
+        await tx.part.update({
+          where: { id: p.partId },
+          data: { stockQty: { decrement: p.quantity } },
+        });
+
+        await tx.servicePart.create({
+          data: {
+            serviceId: req.params.id,
+            partId: p.partId,
+            quantity: p.quantity,
+            unitPrice: part.unitPrice,
+          },
+        });
+      }
+
+      // Recalculate parts cost
+      const allParts = await tx.servicePart.findMany({
+        where: { serviceId: req.params.id },
+      });
+      const partsCost = allParts.reduce((sum, sp) => sum + sp.unitPrice * sp.quantity, 0);
+
+      const job = await tx.serviceJob.findUniqueOrThrow({ where: { id: req.params.id } });
+      await tx.serviceJob.update({
+        where: { id: req.params.id },
+        data: { partsCost, totalCost: partsCost + job.laborCost },
+      });
+    });
+
+    const updated = await prisma.serviceJob.findUnique({
+      where: { id: req.params.id },
+      include: { partsUsed: { include: { part: true } } },
+    });
+
+    res.json(updated);
+  } catch (err) {
+    next(err);
+  }
+});
+
+module.exports = router;

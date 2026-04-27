@@ -1,0 +1,384 @@
+// vehicles.js
+const express = require('express');
+const { z } = require('zod');
+const { PrismaClient } = require('@prisma/client');
+const { authenticate, isAdmin, isManager } = require('../middleware/auth');
+
+const prisma = new PrismaClient();
+
+// ─── VEHICLES ────────────────────────────────────────────────────────────────
+const vehicleRouter = express.Router();
+
+vehicleRouter.get('/', authenticate, async (req, res, next) => {
+  try {
+    const { status, type, model } = req.query;
+    const where = {};
+    if (status) where.status = status;
+    if (type) where.vehicleType = type;
+    if (model) where.model = { contains: model, mode: 'insensitive' };
+
+    const vehicles = await prisma.vehicle.findMany({
+      where,
+      orderBy: [{ status: 'asc' }, { stockAge: 'desc' }],
+    });
+    res.json(vehicles);
+  } catch (err) { next(err); }
+});
+
+vehicleRouter.post('/', authenticate, isManager, async (req, res, next) => {
+  try {
+    const data = z.object({
+      vin: z.string().min(10),
+      model: z.string(),
+      variant: z.string().optional(),
+      color: z.string(),
+      year: z.number().int(),
+      vehicleType: z.enum(['ICE', 'EV', 'HEV', 'PHEV']).optional(),
+      price: z.number().positive(),
+      costPrice: z.number().positive(),
+      location: z.string().optional(),
+    }).parse(req.body);
+
+    const vehicle = await prisma.vehicle.create({ data });
+    res.status(201).json(vehicle);
+  } catch (err) { next(err); }
+});
+
+vehicleRouter.put('/:id', authenticate, isManager, async (req, res, next) => {
+  try {
+    const vehicle = await prisma.vehicle.update({
+      where: { id: req.params.id },
+      data: req.body,
+    });
+    res.json(vehicle);
+  } catch (err) { next(err); }
+});
+
+// ─── CUSTOMERS ───────────────────────────────────────────────────────────────
+const customerRouter = express.Router();
+
+customerRouter.get('/', authenticate, async (req, res, next) => {
+  try {
+    const { search, page = 1, limit = 30 } = req.query;
+    const where = search ? {
+      OR: [
+        { name: { contains: search, mode: 'insensitive' } },
+        { phone: { contains: search } },
+      ],
+    } : {};
+
+    const [customers, total] = await Promise.all([
+      prisma.customer.findMany({
+        where,
+        include: {
+          _count: { select: { leads: true, serviceJobs: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        skip: (page - 1) * limit,
+        take: parseInt(limit),
+      }),
+      prisma.customer.count({ where }),
+    ]);
+    res.json({ customers, total });
+  } catch (err) { next(err); }
+});
+
+customerRouter.post('/', authenticate, async (req, res, next) => {
+  try {
+    const data = z.object({
+      name: z.string().min(2),
+      phone: z.string().min(8),
+      email: z.string().email().optional(),
+      location: z.string(),
+      notes: z.string().optional(),
+    }).parse(req.body);
+
+    const customer = await prisma.customer.create({ data });
+    res.status(201).json(customer);
+  } catch (err) { next(err); }
+});
+
+customerRouter.get('/:id', authenticate, async (req, res, next) => {
+  try {
+    const customer = await prisma.customer.findUniqueOrThrow({
+      where: { id: req.params.id },
+      include: {
+        leads: { orderBy: { createdAt: 'desc' }, take: 10 },
+        serviceJobs: { orderBy: { scheduledAt: 'desc' }, take: 5 },
+        bookings: { orderBy: { createdAt: 'desc' }, take: 5, include: { vehicle: true } },
+        bodyPaintJobs: { orderBy: { createdAt: 'desc' }, take: 5 },
+      },
+    });
+    res.json(customer);
+  } catch (err) { next(err); }
+});
+
+// ─── PARTS ───────────────────────────────────────────────────────────────────
+const partsRouter = express.Router();
+
+partsRouter.get('/', authenticate, async (req, res, next) => {
+  try {
+    const { lowStock, search } = req.query;
+    const where = {};
+    if (lowStock === 'true') where.stockQty = { lte: prisma.part.fields.minStock };
+    if (search) where.name = { contains: search, mode: 'insensitive' };
+
+    const parts = await prisma.part.findMany({ where, orderBy: { name: 'asc' } });
+    res.json(parts);
+  } catch (err) { next(err); }
+});
+
+partsRouter.post('/', authenticate, isManager, async (req, res, next) => {
+  try {
+    const data = z.object({
+      partNumber: z.string(),
+      name: z.string(),
+      category: z.string(),
+      stockQty: z.number().int().min(0),
+      minStock: z.number().int().min(0),
+      unitPrice: z.number().positive(),
+      costPrice: z.number().positive(),
+      supplier: z.string().optional(),
+      location: z.string().optional(),
+    }).parse(req.body);
+
+    const part = await prisma.part.create({ data });
+    res.status(201).json(part);
+  } catch (err) { next(err); }
+});
+
+partsRouter.put('/:id/stock', authenticate, async (req, res, next) => {
+  try {
+    const { adjustment, reason } = z.object({
+      adjustment: z.number().int(),
+      reason: z.string().optional(),
+    }).parse(req.body);
+
+    const part = await prisma.part.update({
+      where: { id: req.params.id },
+      data: { stockQty: { increment: adjustment } },
+    });
+    res.json(part);
+  } catch (err) { next(err); }
+});
+
+// ─── BODY & PAINT ────────────────────────────────────────────────────────────
+const bodyPaintRouter = express.Router();
+
+bodyPaintRouter.get('/', authenticate, async (req, res, next) => {
+  try {
+    const jobs = await prisma.bodyPaintJob.findMany({
+      include: { customer: true },
+      orderBy: { createdAt: 'desc' },
+    });
+    res.json(jobs);
+  } catch (err) { next(err); }
+});
+
+bodyPaintRouter.post('/', authenticate, async (req, res, next) => {
+  try {
+    const data = z.object({
+      customerId: z.string().uuid(),
+      vehicleReg: z.string(),
+      vehicleModel: z.string(),
+      accidentDate: z.string().datetime().optional(),
+      insuranceCompany: z.string().optional(),
+      claimNumber: z.string().optional(),
+      estimatedCost: z.number().positive().optional(),
+      repairNotes: z.string().optional(),
+    }).parse(req.body);
+
+    const job = await prisma.bodyPaintJob.create({
+      data: { ...data, accidentDate: data.accidentDate ? new Date(data.accidentDate) : null },
+      include: { customer: true },
+    });
+    res.status(201).json(job);
+  } catch (err) { next(err); }
+});
+
+bodyPaintRouter.put('/:id/status', authenticate, async (req, res, next) => {
+  try {
+    const { status, approvedCost, finalCost } = z.object({
+      status: z.enum(['INTAKE', 'ASSESSMENT', 'AWAITING_INSURANCE', 'INSURANCE_APPROVED',
+        'IN_REPAIR', 'PAINTING', 'QUALITY_CHECK', 'COMPLETED', 'DELIVERED']),
+      approvedCost: z.number().optional(),
+      finalCost: z.number().optional(),
+    }).parse(req.body);
+
+    const job = await prisma.bodyPaintJob.update({
+      where: { id: req.params.id },
+      data: {
+        status,
+        ...(approvedCost ? { approvedCost, approvedAt: new Date() } : {}),
+        ...(finalCost ? { finalCost } : {}),
+        ...(status === 'COMPLETED' ? { completedAt: new Date() } : {}),
+        ...(status === 'DELIVERED' ? { deliveredAt: new Date() } : {}),
+      },
+    });
+    res.json(job);
+  } catch (err) { next(err); }
+});
+
+// ─── DASHBOARD ───────────────────────────────────────────────────────────────
+const dashboardRouter = express.Router();
+
+dashboardRouter.get('/summary', authenticate, async (req, res, next) => {
+  try {
+    const now = new Date();
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const startOfLastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const endOfLastMonth = new Date(now.getFullYear(), now.getMonth(), 0);
+
+    const [
+      totalLeads, newLeadsThisMonth,
+      activeLeads, lostLeads,
+      bookingsThisMonth, revenueThisMonth,
+      availableVehicles, reservedVehicles,
+      openServiceJobs, completedServiceJobsThisMonth,
+      openBodyPaintJobs,
+      leadsByStatus, leadsBySource,
+    ] = await Promise.all([
+      prisma.lead.count(),
+      prisma.lead.count({ where: { createdAt: { gte: startOfMonth } } }),
+      prisma.lead.count({ where: { status: { notIn: ['LOST', 'BOOKED', 'COLD'] } } }),
+      prisma.lead.count({ where: { status: 'LOST' } }),
+      prisma.salesBooking.count({ where: { createdAt: { gte: startOfMonth } } }),
+      prisma.salesBooking.aggregate({
+        where: { createdAt: { gte: startOfMonth } },
+        _sum: { finalPrice: true },
+      }),
+      prisma.vehicle.count({ where: { status: 'AVAILABLE' } }),
+      prisma.vehicle.count({ where: { status: 'RESERVED' } }),
+      prisma.serviceJob.count({ where: { status: { notIn: ['COMPLETED', 'DELIVERED'] } } }),
+      prisma.serviceJob.count({
+        where: { status: { in: ['COMPLETED', 'DELIVERED'] }, completedAt: { gte: startOfMonth } },
+      }),
+      prisma.bodyPaintJob.count({ where: { status: { notIn: ['COMPLETED', 'DELIVERED'] } } }),
+      prisma.lead.groupBy({ by: ['status'], _count: true }),
+      prisma.lead.groupBy({ by: ['source'], _count: true }),
+    ]);
+
+    // Aging inventory
+    const agingVehicles = await prisma.vehicle.count({
+      where: { stockAge: { gt: 60 }, status: 'AVAILABLE' },
+    });
+
+    // Low stock parts
+    const lowStockParts = await prisma.$queryRaw`
+      SELECT COUNT(*) FROM "Part" WHERE "stockQty" <= "minStock"
+    `;
+
+    res.json({
+      leads: {
+        total: totalLeads,
+        newThisMonth: newLeadsThisMonth,
+        active: activeLeads,
+        lost: lostLeads,
+        byStatus: leadsByStatus,
+        bySource: leadsBySource,
+      },
+      sales: {
+        bookingsThisMonth,
+        revenueThisMonth: revenueThisMonth._sum.finalPrice || 0,
+      },
+      inventory: {
+        available: availableVehicles,
+        reserved: reservedVehicles,
+        aging: agingVehicles,
+      },
+      service: {
+        open: openServiceJobs,
+        completedThisMonth: completedServiceJobsThisMonth,
+      },
+      bodyPaint: {
+        open: openBodyPaintJobs,
+      },
+      alerts: {
+        lowStockParts: Number(lowStockParts[0].count),
+        agingInventory: agingVehicles,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+dashboardRouter.get('/funnel', authenticate, async (req, res, next) => {
+  try {
+    const stages = ['NEW', 'CONTACTED', 'QUALIFIED', 'TEST_DRIVE', 'NEGOTIATION', 'BOOKED'];
+    const counts = await prisma.lead.groupBy({ by: ['status'], _count: true });
+    const map = Object.fromEntries(counts.map(c => [c.status, c._count]));
+    res.json(stages.map(s => ({ stage: s, count: map[s] || 0 })));
+  } catch (err) { next(err); }
+});
+
+dashboardRouter.get('/technician-performance', authenticate, async (req, res, next) => {
+  try {
+    const { from, to } = req.query;
+    const dateWhere = {};
+    if (from) dateWhere.gte = new Date(from);
+    if (to) dateWhere.lte = new Date(to);
+
+    const stats = await prisma.serviceJob.groupBy({
+      by: ['technicianId'],
+      where: { completedAt: dateWhere, technicianId: { not: null } },
+      _count: true,
+      _avg: { feedbackScore: true, totalCost: true },
+    });
+
+    const withNames = await Promise.all(
+      stats.map(async (s) => {
+        const tech = await prisma.user.findUnique({
+          where: { id: s.technicianId },
+          select: { name: true },
+        });
+        return { ...s, technicianName: tech?.name };
+      })
+    );
+
+    res.json(withNames);
+  } catch (err) { next(err); }
+});
+
+// ─── NOTIFICATIONS ────────────────────────────────────────────────────────────
+const notificationsRouter = express.Router();
+
+notificationsRouter.get('/', authenticate, async (req, res, next) => {
+  try {
+    const notifications = await prisma.notification.findMany({
+      where: { userId: req.user.id },
+      orderBy: { createdAt: 'desc' },
+      take: 50,
+    });
+    res.json(notifications);
+  } catch (err) { next(err); }
+});
+
+notificationsRouter.put('/:id/read', authenticate, async (req, res, next) => {
+  try {
+    await prisma.notification.update({
+      where: { id: req.params.id },
+      data: { isRead: true },
+    });
+    res.json({ success: true });
+  } catch (err) { next(err); }
+});
+
+notificationsRouter.put('/mark-all-read', authenticate, async (req, res, next) => {
+  try {
+    await prisma.notification.updateMany({
+      where: { userId: req.user.id, isRead: false },
+      data: { isRead: true },
+    });
+    res.json({ success: true });
+  } catch (err) { next(err); }
+});
+
+module.exports = {
+  vehicleRouter,
+  customerRouter,
+  partsRouter,
+  bodyPaintRouter,
+  dashboardRouter,
+  notificationsRouter,
+};

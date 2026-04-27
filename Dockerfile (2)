@@ -1,0 +1,299 @@
+const cron = require('node-cron');
+const { PrismaClient } = require('@prisma/client');
+
+const prisma = new PrismaClient();
+
+// ─── NOTIFICATION HELPER ────────────────────────────────────────────────────
+async function notify(userId, type, title, message, entityId, entityType) {
+  try {
+    await prisma.notification.create({
+      data: { userId, type, title, message, entityId, entityType },
+    });
+  } catch (e) {
+    console.error('[Automation] Notification failed:', e.message);
+  }
+}
+
+async function notifyManagers(type, title, message, entityId, entityType) {
+  const managers = await prisma.user.findMany({
+    where: { role: { in: ['ADMIN', 'MANAGER'] }, isActive: true },
+    select: { id: true },
+  });
+  await Promise.all(managers.map(m => notify(m.id, type, title, message, entityId, entityType)));
+}
+
+// ─── RULE 1: No follow-up in 48h → alert manager ─────────────────────────────
+async function checkStaleLeads() {
+  const cutoff = new Date(Date.now() - 48 * 60 * 60 * 1000);
+
+  const staleLeads = await prisma.lead.findMany({
+    where: {
+      lastActivityAt: { lt: cutoff },
+      status: { notIn: ['LOST', 'BOOKED', 'COLD'] },
+    },
+    include: {
+      customer: true,
+      assignedTo: { select: { id: true, name: true } },
+    },
+  });
+
+  for (const lead of staleLeads) {
+    // Only alert once per lead until it's updated
+    const recentAlert = await prisma.notification.findFirst({
+      where: {
+        entityId: lead.id,
+        type: 'FOLLOW_UP_REMINDER',
+        createdAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+      },
+    });
+
+    if (!recentAlert) {
+      await notifyManagers(
+        'FOLLOW_UP_REMINDER',
+        'Stale lead needs follow-up',
+        `Lead for ${lead.customer.name} (${lead.interestedModel}) has had no activity for 48+ hours`,
+        lead.id, 'Lead'
+      );
+
+      if (lead.assignedToId) {
+        await notify(lead.assignedToId, 'FOLLOW_UP_REMINDER',
+          'Follow-up required',
+          `You haven't contacted ${lead.customer.name} in 48h`,
+          lead.id, 'Lead'
+        );
+      }
+
+      console.log(`[Automation] Stale lead alert: ${lead.id} (${lead.customer.name})`);
+    }
+  }
+}
+
+// ─── RULE 2: Inactive 7 days → mark COLD ────────────────────────────────────
+async function markColdLeads() {
+  const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+
+  const result = await prisma.lead.updateMany({
+    where: {
+      lastActivityAt: { lt: cutoff },
+      status: { notIn: ['LOST', 'BOOKED', 'COLD'] },
+    },
+    data: { status: 'COLD', temperature: 'COLD' },
+  });
+
+  if (result.count > 0) {
+    console.log(`[Automation] Marked ${result.count} leads as COLD`);
+  }
+}
+
+// ─── RULE 3: Service reminder (last service > 5 months) ─────────────────────
+async function checkServiceReminders() {
+  const fiveMonthsAgo = new Date();
+  fiveMonthsAgo.setMonth(fiveMonthsAgo.getMonth() - 5);
+
+  // Find customers whose last service was > 5 months ago
+  const overdueCustomers = await prisma.$queryRaw`
+    SELECT DISTINCT ON (c.id)
+      c.id as customer_id,
+      c.name,
+      c.phone,
+      sj."completedAt" as last_service
+    FROM "Customer" c
+    JOIN "ServiceJob" sj ON sj."customerId" = c.id
+    WHERE sj.status = 'DELIVERED'
+      AND sj."completedAt" < ${fiveMonthsAgo}
+      AND NOT EXISTS (
+        SELECT 1 FROM "ServiceJob" sj2
+        WHERE sj2."customerId" = c.id
+          AND sj2."completedAt" > ${fiveMonthsAgo}
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM "Notification" n
+        WHERE n."entityId" = c.id::text
+          AND n.type = 'SERVICE_REMINDER'
+          AND n."createdAt" > NOW() - INTERVAL '30 days'
+      )
+    ORDER BY c.id, sj."completedAt" DESC
+    LIMIT 100
+  `;
+
+  for (const c of overdueCustomers) {
+    // In production: trigger WhatsApp/SMS via third-party API
+    console.log(`[Automation] Service reminder due: ${c.name} (${c.phone})`);
+
+    // Notify service team
+    const serviceManagers = await prisma.user.findMany({
+      where: { role: { in: ['MANAGER', 'ADMIN', 'SERVICE'] }, isActive: true },
+      take: 3,
+    });
+
+    for (const sm of serviceManagers) {
+      await notify(sm.id, 'SERVICE_REMINDER',
+        'Service reminder due',
+        `${c.name} is overdue for a service check`,
+        c.customer_id, 'Customer'
+      );
+    }
+  }
+}
+
+// ─── RULE 4: Inventory aging > 60 days → promotion alert ─────────────────────
+async function checkInventoryAging() {
+  // Update stock ages
+  await prisma.$executeRaw`
+    UPDATE "Vehicle"
+    SET "stockAge" = EXTRACT(DAY FROM NOW() - "stockEntryDate")::int
+    WHERE status = 'AVAILABLE'
+  `;
+
+  const agingVehicles = await prisma.vehicle.findMany({
+    where: { stockAge: { gt: 60 }, status: 'AVAILABLE' },
+  });
+
+  for (const v of agingVehicles) {
+    const recentAlert = await prisma.notification.findFirst({
+      where: {
+        entityId: v.id,
+        type: 'INVENTORY_ALERT',
+        createdAt: { gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) },
+      },
+    });
+
+    if (!recentAlert) {
+      await notifyManagers(
+        'INVENTORY_ALERT',
+        'Vehicle needs promotion',
+        `${v.year} ${v.model} ${v.color} (VIN: ${v.vin}) has been in stock ${v.stockAge} days`,
+        v.id, 'Vehicle'
+      );
+    }
+  }
+
+  if (agingVehicles.length > 0) {
+    console.log(`[Automation] Aging inventory: ${agingVehicles.length} vehicles > 60 days`);
+  }
+}
+
+// ─── RULE 5: Body & Paint delay > 3 days without update ─────────────────────
+async function checkBodyPaintDelays() {
+  const threeDaysAgo = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000);
+
+  const delayedJobs = await prisma.bodyPaintJob.findMany({
+    where: {
+      updatedAt: { lt: threeDaysAgo },
+      status: { in: ['ASSESSMENT', 'AWAITING_INSURANCE', 'INSURANCE_APPROVED', 'IN_REPAIR', 'PAINTING'] },
+      delayAlertSent: false,
+    },
+    include: { customer: true },
+  });
+
+  for (const job of delayedJobs) {
+    await notifyManagers(
+      'BODY_PAINT_DELAY',
+      'Body & Paint job delayed',
+      `Job ${job.jobNumber} for ${job.customer.name} (${job.vehicleModel}) has had no update in 3+ days (status: ${job.status})`,
+      job.id, 'BodyPaintJob'
+    );
+
+    await prisma.bodyPaintJob.update({
+      where: { id: job.id },
+      data: { delayAlertSent: true },
+    });
+
+    console.log(`[Automation] Body/paint delay alert: ${job.jobNumber}`);
+  }
+}
+
+// ─── RULE 6: Stock below threshold → procurement alert ───────────────────────
+async function checkLowStock() {
+  const lowStockParts = await prisma.part.findMany({
+    where: { stockQty: { lte: 5 } }, // using raw min threshold
+  });
+
+  // Filter: stockQty <= minStock
+  const belowMin = lowStockParts.filter(p => p.stockQty <= p.minStock);
+
+  for (const part of belowMin) {
+    const recentAlert = await prisma.notification.findFirst({
+      where: {
+        entityId: part.id,
+        type: 'INVENTORY_ALERT',
+        createdAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+      },
+    });
+
+    if (!recentAlert) {
+      await notifyManagers(
+        'INVENTORY_ALERT',
+        'Low stock alert',
+        `${part.name} (${part.partNumber}) is low: ${part.stockQty} remaining (min: ${part.minStock})`,
+        part.id, 'Part'
+      );
+    }
+  }
+}
+
+// ─── RULE 7: Follow-up 3 days after service delivery ─────────────────────────
+async function checkPostServiceFollowUp() {
+  const threeDaysAgo = new Date();
+  threeDaysAgo.setDate(threeDaysAgo.getDate() - 3);
+
+  const delivered = await prisma.serviceJob.findMany({
+    where: {
+      status: 'DELIVERED',
+      deliveredAt: {
+        gte: new Date(threeDaysAgo.getTime() - 60 * 60 * 1000), // ±1h window
+        lte: new Date(threeDaysAgo.getTime() + 60 * 60 * 1000),
+      },
+      followUpSent: false,
+    },
+    include: { customer: true, technician: true },
+  });
+
+  for (const job of delivered) {
+    // In production: send WhatsApp/SMS to customer
+    console.log(`[Automation] Post-service follow-up for job ${job.jobNumber} → ${job.customer.phone}`);
+
+    await prisma.serviceJob.update({
+      where: { id: job.id },
+      data: { followUpSent: true },
+    });
+
+    if (job.technicianId) {
+      await notify(job.technicianId, 'GENERAL',
+        'Follow-up sent',
+        `Post-service follow-up triggered for ${job.customer.name}`,
+        job.id, 'ServiceJob'
+      );
+    }
+  }
+}
+
+// ─── START ENGINE ────────────────────────────────────────────────────────────
+function startAutomationEngine() {
+  // Every 30 minutes: check stale leads
+  cron.schedule('*/30 * * * *', async () => {
+    console.log('[Automation] Running lead stale checks...');
+    await checkStaleLeads().catch(console.error);
+  });
+
+  // Every hour: mark cold leads
+  cron.schedule('0 * * * *', async () => {
+    await markColdLeads().catch(console.error);
+  });
+
+  // Daily at 8am: service reminders, aging inventory
+  cron.schedule('0 8 * * *', async () => {
+    console.log('[Automation] Running daily tasks...');
+    await checkServiceReminders().catch(console.error);
+    await checkInventoryAging().catch(console.error);
+    await checkLowStock().catch(console.error);
+    await checkPostServiceFollowUp().catch(console.error);
+  });
+
+  // Every 4h: body & paint delays
+  cron.schedule('0 */4 * * *', async () => {
+    await checkBodyPaintDelays().catch(console.error);
+  });
+}
+
+module.exports = { startAutomationEngine };
